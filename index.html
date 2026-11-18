@@ -563,7 +563,7 @@ let dailyNoteExpanded = true;
 let remindersDoneExpanded = false;
 let tasksFilterType = 'all';
 let customerSearchQuery = '';
-const CUSTOMERS_PAGE_SIZE = 30;
+const CUSTOMERS_PAGE_SIZE = 60;
 let customersShownLimit = CUSTOMERS_PAGE_SIZE; // reset whenever the search/filter/sort changes
 // each keystroke in a search box used to trigger an immediate full render() — rebuilding the entire
 // tab's HTML (every card, icon, computed stat) and re-attaching every event handler on the page —
@@ -2925,7 +2925,20 @@ function addDismissedDupePairs(pairs){
 }
 // groups likely-duplicate customers together (transitively, via union-find), skipping
 // pairs the user already dismissed as "not the same person"
+// renderCustomers() asks for the duplicate-group count on EVERY render, i.e. every search keystroke —
+// and finding duplicates compares every customer against every other one (name similarity included),
+// which is what made typing in the search box lag even on a computer. Cached by a cheap signature of
+// the fields it actually looks at (id/name/phone + dismissed pairs), so it only recomputes when one of
+// those really changes, not while you're just typing in the search box.
+let _dupeGroupsCache = null;
 function findDuplicateCustomerGroups(){
+  const sig = state.customers.map(c=>c.id+'|'+(c.name||'')+'|'+(c.phone||'')).join('\n') + '##' + [...getDismissedDupePairs()].join(',');
+  if(_dupeGroupsCache && _dupeGroupsCache.sig===sig) return _dupeGroupsCache.groups;
+  const groups = computeDuplicateCustomerGroups();
+  _dupeGroupsCache = { sig, groups };
+  return groups;
+}
+function computeDuplicateCustomerGroups(){
   const dismissed = getDismissedDupePairs();
   const customers = state.customers;
   const n = customers.length;
@@ -3138,6 +3151,25 @@ function performMergeCustomers(group, primaryId){
   persistReminders();
 }
 
+// Customers tab shows just a one-line row per customer (name + the few tags that matter at a glance);
+// tapping it expands the full card (phone, map, all the action buttons). Same idea as the Debtors tab's
+// expandable rows — far less HTML/handlers per keystroke than drawing every full card.
+let customerExpandedIds = new Set();
+function renderCustomerCompactRow(c, distanceKm){
+  const open = customerExpandedIds.has(c.id);
+  const debt = Number(c.debt||0), gas = Number(c.gasCylinders||0);
+  return `<div class="card" style="padding:10px 14px;">
+    <div style="display:flex;justify-content:space-between;align-items:center;cursor:pointer;gap:8px;" data-toggle-cust="${c.id}">
+      <div style="font-weight:700;">${customerTierIconHtml(c.id)} ${escapeHtml(c.name)}</div>
+      <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
+        ${debt>0? `<span class="tag debt">฿${fmtMoney(debt)}</span>`:''}
+        ${gas>0? `<span class="tag gas">${gas} ถัง</span>`:''}
+        <span style="color:var(--ink-soft);">${open?'▲':'▼'}</span>
+      </div>
+    </div>
+    ${open? `<div style="margin-top:10px;border-top:1px dashed var(--border);padding-top:10px;">${renderCustomerCard(c, { distanceKm })}</div>` : ''}
+  </div>`;
+}
 function renderCustomers(){
   const dupeGroupCount = findDuplicateCustomerGroups().length;
   const toolRow = `<div class="btnrow" style="margin-bottom:10px;"><button class="btn ghost small" id="openImportBtn">📋 นำเข้าหลายรายการ</button><button class="btn ghost small" id="exportCsvBtn">📤 ส่งออก CSV</button><button class="btn ${dupeGroupCount? 'primary':'ghost'} small" id="openDupeCheckBtn">🔀 ตรวจสอบชื่อซ้ำ${dupeGroupCount? ` (${dupeGroupCount})` : ''}</button><button class="btn ghost small" id="openManualMergeBtn">🔀 รวมลูกค้าเอง</button></div>`;
@@ -3207,7 +3239,7 @@ function renderCustomers(){
       const coord = coordFromAddress(c.address);
       if(coord) distanceKm = haversineKm(truckPinCoord, coord);
     }
-    return renderCustomerCard(c, { distanceKm });
+    return renderCustomerCompactRow(c, distanceKm);
   }).join('') + (list.length>shown.length? `<div class="btnrow" style="margin:10px 0;"><button class="btn ghost" id="showMoreCustomersBtn">⬇️ แสดงเพิ่ม (เหลืออีก ${list.length-shown.length} คน)</button></div>` : '')
   : '<div class="empty">ไม่พบลูกค้าที่ตรงกับเงื่อนไข</div>';
   return toolRow + searchBar + toggleBtn + panel + `<div class="rem-meta" style="margin-bottom:8px;">พบ ${list.length} คน${list.length>shown.length? ` (แสดง ${shown.length})`:''}</div>` + listHtml;
@@ -7063,6 +7095,11 @@ function attachHandlers(){
   const toggleCustomersFilter = document.getElementById('toggleCustomersFilter');
   if(toggleCustomersFilter) toggleCustomersFilter.addEventListener('click', ()=>{ customersFilterOpen = !customersFilterOpen; render(); });
   document.querySelectorAll('[data-cust-filter]').forEach(b=>b.addEventListener('click', ()=>{ customersFilterType = b.dataset.custFilter; customersShownLimit = CUSTOMERS_PAGE_SIZE; render(); }));
+  document.querySelectorAll('[data-toggle-cust]').forEach(el=>el.addEventListener('click', ()=>{
+    const id = el.dataset.toggleCust;
+    if(customerExpandedIds.has(id)) customerExpandedIds.delete(id); else customerExpandedIds.add(id);
+    render();
+  }));
   const showMoreCustomersBtn = document.getElementById('showMoreCustomersBtn');
   if(showMoreCustomersBtn) showMoreCustomersBtn.addEventListener('click', ()=>{ customersShownLimit += CUSTOMERS_PAGE_SIZE; render(); });
   document.querySelectorAll('[data-cust-sort]').forEach(b=>b.addEventListener('click', ()=>{
