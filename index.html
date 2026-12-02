@@ -1086,13 +1086,70 @@ function inventoryRemoveEmpty(sz, brand, qty){
   slot.empty = Math.max(0, Number(slot.empty||0) - qty);
 }
 // apply the effect of a delivery breakdown (e.g. from a sale or completed task) on shop stock
+// splits a delivery's line items into the tanks whose empties are still owed (pending) vs. already
+// swapped (returned), for the case where a customer hands back only SOME empties — e.g. 2 delivered,
+// 1 empty returned, 1 still owed. `pendingQty` may be a number (how many are owed) or a boolean (true =
+// all owed, false = none, the old all-or-nothing checkbox). Pending units are taken from the line
+// items in order. Returns { pending:[items], returned:[items] }.
+function splitPendingItems(items, pendingQty){
+  // pendingQty can also be a per-brand/size map like {"15|ptt":1,"15|regular":0} (see pendingRowsHtml),
+  // so "1 of the 2 came back" can say WHICH brand is still owed instead of guessing from line order
+  const isMap = pendingQty && typeof pendingQty==='object';
+  const map = isMap ? { ...pendingQty } : null;
+  let remaining = isMap ? 0 : (pendingQty===true ? Infinity : (pendingQty===false || !pendingQty ? 0 : Number(pendingQty)));
+  const pending = [], returned = [];
+  items.forEach(item=>{
+    const qty = Number(item.qty||0);
+    let pend;
+    if(isMap){
+      const key = item.size+'|'+item.brand;
+      pend = Math.min(qty, Math.max(0, Number(map[key]||0)));
+      map[key] = Math.max(0, Number(map[key]||0)) - pend;
+    } else {
+      pend = Math.min(qty, remaining);
+      remaining -= pend;
+    }
+    if(pend>0) pending.push({ ...item, qty: pend });
+    if(qty-pend>0) returned.push({ ...item, qty: qty-pend });
+  });
+  return { pending, returned };
+}
+// per-brand/size "ค้างกี่ใบ" inputs shown when ค้างถัง is ticked: one row per size+brand actually being
+// delivered, each defaulting to ALL of that line (= nothing returned yet). `prev` keeps what was typed
+// when the rows get refreshed after the delivered tanks change.
+function aggregateLineItems(items){
+  const m = {};
+  items.forEach(i=>{ const k=i.size+'|'+i.brand; m[k] = m[k] || { size:i.size, brand:i.brand, qty:0 }; m[k].qty += Number(i.qty||0); });
+  return Object.values(m).filter(i=>i.qty>0);
+}
+function renderPendingRows(boxId, items, prev){
+  const box = document.getElementById(boxId);
+  if(!box) return;
+  const agg = aggregateLineItems(items);
+  if(!agg.length){ box.innerHTML = '<div class="rem-meta">เลือกถังที่ส่งก่อน แล้วกด "🔄 อัปเดตรายการ"</div>'; return; }
+  box.innerHTML = agg.map(i=>{
+    const key = i.size+'|'+i.brand;
+    const val = prev && prev[key]!=null ? Math.min(i.qty, Math.max(0, Number(prev[key])||0)) : i.qty;
+    return `<div style="display:flex;align-items:center;gap:8px;margin-bottom:4px;">
+      <span style="flex:1;font-size:13px;">${i.size}kg ${GAS_BRAND_LABELS[i.brand]||escapeHtml(i.brand)} · ส่ง ${i.qty} ใบ → ค้างถัง</span>
+      <input data-pend-key="${key}" data-pend-max="${i.qty}" type="text" inputmode="numeric" value="${val}" style="width:56px;text-align:center;"> <span style="font-size:13px;">ใบ</span>
+    </div>`;
+  }).join('');
+}
+function readPendingMap(boxId){
+  const map = {};
+  document.querySelectorAll(`#${boxId} [data-pend-key]`).forEach(inp=>{
+    map[inp.dataset.pendKey] = Math.max(0, Math.min(Number(inp.dataset.pendMax), Math.floor(Number(inp.value)||0)));
+  });
+  return map;
+}
 function applyDeliveryToInventory(breakdown, cylinderPending){
   if(!breakdown) return;
-  breakdownToLineItems(breakdown).forEach(item=>{
-    inventoryRemoveFull(item.size, item.brand, item.qty);
-    if(!cylinderPending) inventoryAddEmpty(item.size, item.brand, item.qty); // immediate exchange: empty comes back right away
-    // if cylinderPending, the empty stays out with the customer (tracked via customer.gasCylinders) until returned
-  });
+  const { returned } = splitPendingItems(breakdownToLineItems(breakdown), cylinderPending);
+  breakdownToLineItems(breakdown).forEach(item=>{ inventoryRemoveFull(item.size, item.brand, item.qty); });
+  // immediate exchange: only the empties actually handed back come into stock right away; the rest stay
+  // out with the customer (tracked via customer.gasCylinders) until returned
+  returned.forEach(item=>{ inventoryAddEmpty(item.size, item.brand, item.qty); });
   persistInventory();
 }
 // apply the effect of a restock purchase on shop stock (supplier delivers full cylinders).
@@ -3155,6 +3212,7 @@ function performMergeCustomers(group, primaryId){
 // tapping it expands the full card (phone, map, all the action buttons). Same idea as the Debtors tab's
 // expandable rows — far less HTML/handlers per keystroke than drawing every full card.
 let customerExpandedIds = new Set();
+let historyShowAllIds = new Set(); // customers whose order history is shown in full instead of just the latest 8
 function renderCustomerCompactRow(c, distanceKm){
   const open = customerExpandedIds.has(c.id);
   const debt = Number(c.debt||0), gas = Number(c.gasCylinders||0);
@@ -3365,7 +3423,7 @@ function renderCustomerCard(c, opts){
         <div class="stat"><div class="label">ยอดรวมทั้งหมด</div><div class="value sale">฿${fmtMoney(stats.totalAmount)}</div></div>
         <div class="stat"><div class="label">สั่งล่าสุด</div><div class="value" style="font-size:14px;">${stats.lastDate? fmtDateShort(stats.lastDate) : '-'}</div></div>
       </div>
-      ${stats.orders.length? stats.orders.slice(0,8).map(o=>`<div class="rem-meta" style="margin-top:5px;cursor:pointer;text-decoration:underline dotted;text-underline-offset:3px;" data-edit-history-sale="${o.id}" title="แตะเพื่อแก้ไขรายการนี้ (บางอันบันทึกผิดแก้ได้ตรงนี้)">${fmtDateShort(o.date)} — ฿${fmtMoney(o.amount)}${o.gasQty? ' · '+o.gasQty+' ถัง':''}${o.note? ' · '+escapeHtml(o.note):''}</div>${tankDetailsSummaryHtml(o.tankDetails)}`).join('') + '<div class="rem-meta" style="margin-top:6px;">✏️ แตะรายการด้านบนเพื่อแก้ไข ถ้าบันทึกผิด</div>' : '<div class="rem-meta">ยังไม่มีประวัติการสั่งซื้อ</div>'}
+      ${stats.orders.length? (historyShowAllIds.has(c.id)? stats.orders : stats.orders.slice(0,8)).map(o=>`<div class="rem-meta" style="margin-top:5px;cursor:pointer;text-decoration:underline dotted;text-underline-offset:3px;" data-edit-history-sale="${o.id}" title="แตะเพื่อแก้ไขรายการนี้ (บางอันบันทึกผิดแก้ได้ตรงนี้)">${fmtDateShort(o.date)} — ฿${fmtMoney(o.amount)}${o.gasQty? ' · '+o.gasQty+' ถัง':''}${o.note? ' · '+escapeHtml(o.note):''}</div>${tankDetailsSummaryHtml(o.tankDetails)}`).join('') + (stats.orders.length>8? `<div class="btnrow" style="margin-top:6px;"><button type="button" class="btn ghost small" data-toggle-history-all="${c.id}">${historyShowAllIds.has(c.id)? '▲ แสดงแค่ 8 รายการล่าสุด' : `⬇️ แสดงทั้งหมด (${stats.orders.length} รายการ)`}</button></div>` : '') + '<div class="rem-meta" style="margin-top:6px;">✏️ แตะรายการด้านบนเพื่อแก้ไข ถ้าบันทึกผิด</div>' : '<div class="rem-meta">ยังไม่มีประวัติการสั่งซื้อ</div>'}
     </div>` : ''}
   </div>`;
 }
@@ -4148,7 +4206,7 @@ function renderDailyDeliveryList(){
       <div class="btnrow" style="margin-top:6px;">
         ${Number(s.gasQty||0)>0? `<span class="tag gas">${gasBrandIconsHtml(s.gasBreakdown, 16) || '🛢️'} ${s.gasQty} ถัง</span>` : ''}
         <span class="tag ${s.unpaid?'debt':'paid'}" data-toggle-unpaid="${s.id}" style="cursor:pointer;">${s.unpaid? '❗ ค้างจ่าย':'✓ จ่ายแล้ว'}</span>
-        <span class="tag ${s.cylinderPending?'debt':'paid'}" data-toggle-cyl="${s.id}" style="cursor:pointer;">${s.cylinderPending? '❗ ค้างถัง':'✓ คืนถังแล้ว'}</span>
+        <span class="tag ${s.cylinderPending?'debt':'paid'}" data-toggle-cyl="${s.id}" style="cursor:pointer;">${s.cylinderPending? ('❗ ค้างถัง'+(s.cylinderPendingQty && s.cylinderPendingQty < Number(s.gasQty||0)? ` ${s.cylinderPendingQty}/${s.gasQty} ใบ` : '')):'✓ คืนถังแล้ว'}</span>
         <button class="btn ghost small" data-edit-sale="${s.id}">แก้ไข</button>
         <button class="btn ghost small" data-bill-sale="${s.id}">🧾 บิล</button>
         ${link? `<a class="maps-link" href="${link}" target="_blank" rel="noopener">🧭 นำทาง</a>` : ''}
@@ -4281,6 +4339,11 @@ function openSaleForm(presetCustomerId, editId){
       <div class="field">
         <label style="display:flex;align-items:center;gap:8px;font-weight:400;"><input type="checkbox" id="f_unpaid" style="width:auto;" ${editing && editing.unpaid?'checked':''}> ค้างจ่ายเงิน</label>
         <label style="display:flex;align-items:center;gap:8px;font-weight:400;margin-top:6px;"><input type="checkbox" id="f_cylpending" style="width:auto;" ${editing && editing.cylinderPending?'checked':''}> ค้างถัง (ยังไม่คืนถังเปล่า)</label>
+        <div id="cylPendingQtyBox" style="${editing && editing.cylinderPending?'':'display:none;'}margin-top:6px;">
+          <label>ค้างถังกี่ใบ แยกตามยี่ห้อ/ขนาด (ที่เหลือถือว่าคืนมาแล้ว)</label>
+          <div id="cylPendingRows"></div>
+          <button type="button" class="btn ghost small" id="cylPendingRefreshBtn" style="margin-top:4px;">🔄 อัปเดตรายการตามถังที่ขาย</button>
+        </div>
       </div>
       ${tankDetailsBuilderHtml('saleTk', editing? editing.tankDetails : null)}
       <div class="btnrow">
@@ -4293,6 +4356,15 @@ function openSaleForm(presetCustomerId, editId){
   renderLineItemsBox('sale');
   renderOtherLineItemsBox('saleOtherLine');
   initTankDetailsBuilder('saleTk');
+  const saleCylPendingCb = document.getElementById('f_cylpending');
+  saleCylPendingCb.addEventListener('change', ()=>{
+    document.getElementById('cylPendingQtyBox').style.display = saleCylPendingCb.checked ? '' : 'none';
+    if(saleCylPendingCb.checked) renderPendingRows('cylPendingRows', breakdownToLineItems(window._lineBuilders['sale']||[]), readPendingMap('cylPendingRows'));
+  });
+  document.getElementById('cylPendingRefreshBtn').addEventListener('click', ()=>{
+    renderPendingRows('cylPendingRows', breakdownToLineItems(window._lineBuilders['sale']||[]), readPendingMap('cylPendingRows'));
+  });
+  if(editing && editing.cylinderPending) renderPendingRows('cylPendingRows', breakdownToLineItems(window._lineBuilders['sale']||[]), editing.cylinderPendingMap || null);
 
   // shows a "ใช้เครดิตไทยช่วยไทย" field only when the currently-selected customer actually has a
   // banked credit balance (see openAddThaiChuayCreditPrompt) — capped so it can never exceed either
@@ -4455,6 +4527,15 @@ function openSaleForm(presetCustomerId, editId){
     runningResidual -= tapPrachanatAutoApply;
     const totalCreditApplied = creditApplied + tapThaiChuayAutoApply;
     const totalPrachanatCreditApplied = prachanatManualApplied + tapPrachanatAutoApply;
+    const saleGasQty = sumGasBreakdown(breakdown);
+    // partial empty-return: how many of these tanks' empties are still owed (see openTaskCompleteForm)
+    let cylPendingMap = null;
+    if(document.getElementById('f_cylpending').checked && saleGasQty>0){
+      if(!document.querySelector('#cylPendingRows [data-pend-key]')) renderPendingRows('cylPendingRows', breakdownToLineItems(breakdown), null);
+      cylPendingMap = readPendingMap('cylPendingRows');
+    }
+    const pendingItems = splitPendingItems(breakdownToLineItems(breakdown), cylPendingMap || false).pending;
+    const cylPendingQty = pendingItems.reduce((a,i)=>a+i.qty,0);
     const data = {
       date: document.getElementById('f_date').value || todayISO(),
       amount: amt,
@@ -4467,13 +4548,15 @@ function openSaleForm(presetCustomerId, editId){
       otherItems,
       pickup: document.getElementById('f_pickup').checked,
       unpaid: document.getElementById('f_unpaid').checked,
-      cylinderPending: document.getElementById('f_cylpending').checked,
+      cylinderPending: cylPendingQty>0,
+      cylinderPendingQty: cylPendingQty,
+      cylinderPendingMap: cylPendingMap,
       tankDetails: readTankDetails('saleTk')
     };
     if(editing){ Object.assign(editing, data); }
     else {
       state.sales.push({ id:uid(), ...data, createdAt: Date.now() });
-      applyDeliveryToInventory(data.gasBreakdown, data.cylinderPending);
+      applyDeliveryToInventory(data.gasBreakdown, data.cylinderPending? cylPendingMap : false);
       // ถังบนรถ (truck stock) อ้างอิงเฉพาะหน้างานส่งเท่านั้น — การบันทึกยอดขายที่หน้านี้ไม่กระทบถังบนรถ
       if(customerId){
         const applyCustomerMutation = fresh=>{
@@ -4491,7 +4574,7 @@ function openSaleForm(presetCustomerId, editId){
             updated.prachanatCredit = Number(updated.prachanatCredit||0) + tapPrachanatAmount - tapPrachanatAutoApply;
             updated.prachanatCreditLog = [...(updated.prachanatCreditLog||[]), { id: uid(), date: todayISO(), amount: tapPrachanatAmount, times: tapPrachanatCards, note: 'จ่ายด้วยบัตรประชารัฐตอนนี้เลย (ซื้อแก๊ส)' }];
           }
-          if(data.cylinderPending && data.gasQty>0) addToCustomerGasBreakdown(updated, breakdownToLineItems(breakdown));
+          if(data.cylinderPending && data.gasQty>0) addToCustomerGasBreakdown(updated, pendingItems);
           return updated;
         };
         if(justCreatedNewCustomer){
@@ -5336,12 +5419,17 @@ function setTruckStockFullFromCustomers(items){
 function applyDeliveryToTruckStock(breakdown, cylinderPending){
   if(!breakdown) return;
   state.truckStock = state.truckStock || [];
-  breakdownToLineItems(breakdown).forEach(item=>{
+  const allItems = breakdownToLineItems(breakdown);
+  const { returned } = splitPendingItems(allItems, cylinderPending);
+  allItems.forEach(item=>{
     if(!item.qty) return;
     let entry = state.truckStock.find(l=>l.size===item.size && l.brand===item.brand);
     if(!entry){ entry = { size:item.size, brand:item.brand, full:0, empty:0 }; state.truckStock.push(entry); }
     entry.full = Math.max(0, Number(entry.full||0) - item.qty);
-    if(!cylinderPending) entry.empty = Number(entry.empty||0) + item.qty;
+    const back = returned.filter(r=>r.size===item.size && r.brand===item.brand).reduce((a,r)=>a+r.qty,0);
+    // `returned` is split from the same ordered list, so a size/brand split across several lines is
+    // credited once (on its first line) rather than once per line
+    if(back>0 && allItems.find(x=>x.size===item.size && x.brand===item.brand)===item) entry.empty = Number(entry.empty||0) + back;
   });
   persistTruckStock();
 }
@@ -6031,7 +6119,15 @@ function renderTasks(){
       if(Number(cust.debt||0)>0) oldDebtParts.push(`-${fmtMoney(cust.debt)}`);
       if(Number(cust.gasCylinders||0)>0) oldDebtParts.push(`ค้าง${cust.gasCylinders}ถัง`);
     }
-    const oldDebtBadge = oldDebtParts.length? ` <span style="color:var(--red);font-size:11px;font-weight:700;">${oldDebtParts.join(' ')}</span>` : '';
+    // matching green badge for banked ไทยช่วยไทย/ประชารัฐ credit (+฿ amount), so the driver also sees
+    // what the customer can use against this order
+    const creditParts = [];
+    if(cust){
+      if(Number(cust.thaiChuayCredit||0)>0) creditParts.push(`+${fmtMoney(cust.thaiChuayCredit)}`);
+      if(Number(cust.prachanatCredit||0)>0) creditParts.push(`+${fmtMoney(cust.prachanatCredit)}🪪`);
+    }
+    const oldDebtBadge = (oldDebtParts.length? ` <span style="color:var(--red);font-size:11px;font-weight:700;">${oldDebtParts.join(' ')}</span>` : '')
+      + (creditParts.length? ` <span style="color:var(--green);font-size:11px;font-weight:700;" title="เครดิตคงเหลือ">${creditParts.join(' ')}</span>` : '');
     const hasPrachanatCredit = cust && Number(cust.prachanatCredit||0)>0 && getShowPrachanatTaskIcon();
     // per user's request: drop the urgency wording/elapsed-time text (the colored emoji next to
     // the name is enough on its own) and show ซอย/หมู่/จุดสังเกต here instead, same text size
@@ -6331,7 +6427,19 @@ function openTaskCompleteForm(taskId){
       <div class="field">
         <label style="display:flex;align-items:center;gap:8px;font-weight:400;"><input type="checkbox" id="f_unpaid" style="width:auto;"> ยังไม่จ่ายเงิน (ค้างจ่าย)</label>
         <label style="display:flex;align-items:center;gap:8px;font-weight:400;margin-top:6px;"><input type="checkbox" id="f_cylpending" style="width:auto;"> ยังไม่คืนถังเปล่า (ค้างถัง)</label>
+        <div id="cylPendingQtyBox" style="display:none;margin-top:6px;">
+          <label>ค้างถังกี่ใบ แยกตามยี่ห้อ/ขนาด (ที่เหลือถือว่าคืนมาแล้ว)</label>
+          <div id="cylPendingRows"></div>
+          <button type="button" class="btn ghost small" id="cylPendingRefreshBtn" style="margin-top:4px;">🔄 อัปเดตรายการตามถังที่ส่ง</button>
+        </div>
       </div>
+      ${(cust && Number(cust.debt||0)>0)? `
+      <div class="field" style="padding-top:10px;border-top:1px dashed var(--border);">
+        <label>💰 ชำระหนี้เก่าด้วย (ลูกค้าค้างอยู่ ฿${fmtMoney(cust.debt)}) — ไม่ใส่ก็ได้</label>
+        <input type="text" inputmode="decimal" min="0" step="0.01" id="f_payOldDebt" placeholder="0">
+        <button type="button" class="btn ghost small" id="payOldDebtFullBtn" style="margin-top:6px;">💯 จ่ายหนี้เก่าเต็มจำนวน (฿${fmtMoney(cust.debt)})</button>
+        <div class="rem-meta" style="margin-top:4px;">แยกจาก "จำนวนเงินที่ได้รับ" ด้านบน (ค่าแก๊สรอบนี้) — เงินส่วนนี้จะหักจากยอดค้างเก่า และบันทึกเป็นรับชำระหนี้</div>
+      </div>` : ''}
       ${tankDetailsBuilderHtml('taskTk', null)}
       ${isNewName? `
       <div class="field" style="margin-top:10px;padding-top:10px;border-top:1px dashed var(--border);">
@@ -6395,6 +6503,17 @@ function openTaskCompleteForm(taskId){
     document.getElementById('f_tapThaiChuayAmount').value = 334 * n;
     document.getElementById('f_tapThaiChuayTimes').value = n;
   }));
+  const tcCylPendingCb = document.getElementById('f_cylpending');
+  tcCylPendingCb.addEventListener('change', ()=>{
+    const box = document.getElementById('cylPendingQtyBox');
+    box.style.display = tcCylPendingCb.checked ? '' : 'none';
+    if(tcCylPendingCb.checked) renderPendingRows('cylPendingRows', breakdownToLineItems(window._lineBuilders['taskCompleteLine']||[]), null);
+  });
+  document.getElementById('cylPendingRefreshBtn').addEventListener('click', ()=>{
+    renderPendingRows('cylPendingRows', breakdownToLineItems(window._lineBuilders['taskCompleteLine']||[]), readPendingMap('cylPendingRows'));
+  });
+  const payOldDebtFullBtn = document.getElementById('payOldDebtFullBtn');
+  if(payOldDebtFullBtn) payOldDebtFullBtn.addEventListener('click', ()=>{ document.getElementById('f_payOldDebt').value = Number(cust.debt||0); });
   document.getElementById('useSuggestedPriceBtn').addEventListener('click', ()=>{
     const b = window._lineBuilders['taskCompleteLine']||[];
     const pickup = document.getElementById('f_pickup').checked;
@@ -6408,7 +6527,20 @@ function openTaskCompleteForm(taskId){
     const amt = Number(document.getElementById('f_amount').value)||0;
     const pickup = document.getElementById('f_pickup').checked;
     const unpaid = document.getElementById('f_unpaid').checked;
-    const cylinderPending = document.getElementById('f_cylpending').checked;
+    // how many of the delivered tanks' empties are still owed — partial returns allowed (e.g. 2 delivered,
+    // 1 empty handed back → pendingQty 1). Ticking the box without changing the number = all of them.
+    // per size+brand map of how many empties are still owed (so it's explicit WHICH brand didn't come back)
+    let cylPendingMap = null;
+    if(document.getElementById('f_cylpending').checked && gasQty>0){
+      if(!document.querySelector('#cylPendingRows [data-pend-key]')) renderPendingRows('cylPendingRows', breakdownToLineItems(breakdown), null);
+      cylPendingMap = readPendingMap('cylPendingRows');
+    }
+    const pendingSplit = splitPendingItems(breakdownToLineItems(breakdown), cylPendingMap || false);
+    const pendingItems = pendingSplit.pending;
+    const cylPendingQty = pendingItems.reduce((a,i)=>a+i.qty,0);
+    const cylinderPending = cylPendingQty>0 && gasQty>0;
+    const payOldDebtInput = document.getElementById('f_payOldDebt');
+    const payOldDebt = (payOldDebtInput && cust)? Math.max(0, Math.min(Number(payOldDebtInput.value)||0, Number(cust.debt||0))) : 0;
     const saveAsCustomer = isNewName && document.getElementById('f_saveAsCustomer') && document.getElementById('f_saveAsCustomer').checked;
     const creditInput = document.getElementById('f_creditApplied');
     const availableCredit = (cust && !saveAsCustomer)? Number(cust.thaiChuayCredit||0) : 0;
@@ -6447,8 +6579,8 @@ function openTaskCompleteForm(taskId){
         soi: t.soi || '',
         moo: t.moo || '',
         landmark: t.landmark || '',
-        gasCylindersBreakdown: cylinderPending? breakdownToLineItems(breakdown) : [],
-        gasCylinders: cylinderPending? gasQty : 0,
+        gasCylindersBreakdown: cylinderPending? pendingItems : [],
+        gasCylinders: cylinderPending? cylPendingQty : 0,
         debt: unpaid? residual : 0,
         notes: t.note || '',
         prachanatCredit: tapPrachanatNow? Math.max(0, tapPrachanatAmount - tapPrachanatAutoApply) : 0,
@@ -6466,19 +6598,31 @@ function openTaskCompleteForm(taskId){
         id: uid(), date: todayISO(), amount: amt, creditApplied: totalCreditApplied, prachanatCreditApplied: totalPrachanatCreditApplied,
         customerId: finalCustomerId,
         note: finalCustomerId? '' : displayName,
-        gasQty, gasBreakdown: breakdown, otherItems, pickup, unpaid, cylinderPending, tankDetails: readTankDetails('taskTk'),
+        gasQty, gasBreakdown: breakdown, otherItems, pickup, unpaid, cylinderPending, cylinderPendingQty: cylPendingQty, tankDetails: readTankDetails('taskTk'),
         createdAt: Date.now()
       });
       persistSales();
     }
+    // old debt paid in cash at the door — booked exactly like the Customers-tab "ชำระเงิน" flow (a
+    // separate "รับชำระหนี้" income entry + the debtPaymentLog applied below), not folded into this
+    // delivery's own sale record, so the delivery's price/history stays clean
+    if(payOldDebt>0 && t.customerId && !saveAsCustomer){
+      state.sales.push({ id:uid(), date:todayISO(), amount:payOldDebt, customerId:t.customerId, note:'รับชำระหนี้ (ตอนส่งแก๊ส)', createdAt: Date.now() });
+      persistSales();
+    }
     if(gasQty>0){
-      applyDeliveryToInventory(breakdown, cylinderPending);
+      const pendingArg = cylinderPending? cylPendingMap : false;
+      applyDeliveryToInventory(breakdown, pendingArg);
       // ลูกค้าหน้าร้าน (pickup) มารับถังที่ร้านเองโดยตรง ไม่ได้ผ่านรถส่งของ — ไม่ควรหักถังในรถ
-      if(!pickup) applyDeliveryToTruckStock(breakdown, cylinderPending);
+      if(!pickup) applyDeliveryToTruckStock(breakdown, pendingArg);
     }
     if(t.customerId && !saveAsCustomer){
       adjustCustomerRemote(t.customerId, fresh=>{
         const updated = cloneCustomerForEdit(fresh);
+        if(payOldDebt>0){
+          updated.debt = Math.max(0, Number(updated.debt||0) - payOldDebt);
+          updated.debtPaymentLog = [...(updated.debtPaymentLog||[]), { id: uid(), date: todayISO(), type:'money', amount: payOldDebt }]; // resets the บัญชีดำ clock, same as any repayment
+        }
         if(unpaid && residual>0) updated.debt = Number(updated.debt||0) + residual;
         if(creditApplied>0) updated.thaiChuayCredit = Math.max(0, Number(updated.thaiChuayCredit||0) - creditApplied);
         if(prachanatManualApplied>0) updated.prachanatCredit = Math.max(0, Number(updated.prachanatCredit||0) - prachanatManualApplied);
@@ -6492,7 +6636,7 @@ function openTaskCompleteForm(taskId){
           updated.prachanatCredit = Number(updated.prachanatCredit||0) + tapPrachanatAmount - tapPrachanatAutoApply;
           updated.prachanatCreditLog = [...(updated.prachanatCreditLog||[]), { id: uid(), date: todayISO(), amount: tapPrachanatAmount, times: tapPrachanatCards, note: 'จ่ายด้วยบัตรประชารัฐตอนนี้เลย (ส่งแก๊ส)' }];
         }
-        if(cylinderPending && gasQty>0) addToCustomerGasBreakdown(updated, breakdownToLineItems(breakdown));
+        if(cylinderPending && gasQty>0) addToCustomerGasBreakdown(updated, pendingItems);
         return updated;
       }).then(()=>render());
     }
@@ -7095,6 +7239,11 @@ function attachHandlers(){
   const toggleCustomersFilter = document.getElementById('toggleCustomersFilter');
   if(toggleCustomersFilter) toggleCustomersFilter.addEventListener('click', ()=>{ customersFilterOpen = !customersFilterOpen; render(); });
   document.querySelectorAll('[data-cust-filter]').forEach(b=>b.addEventListener('click', ()=>{ customersFilterType = b.dataset.custFilter; customersShownLimit = CUSTOMERS_PAGE_SIZE; render(); }));
+  document.querySelectorAll('[data-toggle-history-all]').forEach(b=>b.addEventListener('click', ()=>{
+    const id = b.dataset.toggleHistoryAll;
+    if(historyShowAllIds.has(id)) historyShowAllIds.delete(id); else historyShowAllIds.add(id);
+    render();
+  }));
   document.querySelectorAll('[data-toggle-cust]').forEach(el=>el.addEventListener('click', ()=>{
     const id = el.dataset.toggleCust;
     if(customerExpandedIds.has(id)) customerExpandedIds.delete(id); else customerExpandedIds.add(id);
