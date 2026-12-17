@@ -26,6 +26,7 @@
 </script>
 <script type="module">
   import { initializeApp } from "https://www.gstatic.com/firebasejs/10.13.2/firebase-app.js";
+  import { getAuth, onAuthStateChanged, signInWithEmailAndPassword, signOut } from "https://www.gstatic.com/firebasejs/10.13.2/firebase-auth.js";
   import { getFirestore, initializeFirestore, persistentLocalCache, persistentMultipleTabManager, doc, getDoc, setDoc, onSnapshot, runTransaction } from "https://www.gstatic.com/firebasejs/10.13.2/firebase-firestore.js";
 
   const firebaseConfig = {
@@ -102,7 +103,70 @@
     });
   };
 
-  window._fbReadyResolve();
+  // ---- Login gate ----
+  // Firestore rules only let signed-in shop accounts read/write, so nothing touches the database
+  // until Firebase Auth has a user. The sign-in is remembered on each device (also offline), so the
+  // login screen only appears the first time on a new phone/browser or after signing out.
+  function showLoginScreen(){
+    if(document.getElementById('fbLoginGate')) return;
+    window._fbAwaitingLogin = true;
+    const gate = document.createElement('div');
+    gate.id = 'fbLoginGate';
+    gate.innerHTML = `
+      <form id="fbLoginForm" style="background:#FBFAF5;border:2px solid #232A22;border-radius:14px;padding:24px 22px;width:min(340px,90vw);box-shadow:0 10px 30px rgba(0,0,0,.25);font-family:'Sarabun',sans-serif;color:#232A22">
+        <div style="font-size:22px;font-weight:700;margin-bottom:4px">สมุดบัญชีร้าน</div>
+        <div style="font-size:14px;color:#5C6255;margin-bottom:16px">เข้าสู่ระบบเพื่อใช้งาน</div>
+        <input id="fbLoginEmail" type="email" autocomplete="username" placeholder="อีเมล" required style="width:100%;padding:12px;font-size:16px;border:1px solid #DDD6C2;border-radius:8px;margin-bottom:10px;font-family:inherit">
+        <input id="fbLoginPass" type="password" autocomplete="current-password" placeholder="รหัสผ่าน" required style="width:100%;padding:12px;font-size:16px;border:1px solid #DDD6C2;border-radius:8px;margin-bottom:12px;font-family:inherit">
+        <div id="fbLoginErr" style="color:#B23A2E;font-size:14px;min-height:20px;margin-bottom:6px"></div>
+        <button id="fbLoginBtn" type="submit" style="width:100%;padding:12px;font-size:17px;font-weight:700;background:#DB6B2A;color:#fff;border:none;border-radius:8px;font-family:inherit">เข้าสู่ระบบ</button>
+      </form>`;
+    gate.style.cssText = 'position:fixed;inset:0;z-index:99999;display:flex;align-items:center;justify-content:center;background:rgba(35,42,34,.92)';
+    document.body.appendChild(gate);
+    document.getElementById('fbLoginForm').addEventListener('submit', async (ev)=>{
+      ev.preventDefault();
+      const btn = document.getElementById('fbLoginBtn');
+      const err = document.getElementById('fbLoginErr');
+      btn.disabled = true; btn.textContent = 'กำลังเข้าสู่ระบบ...'; err.textContent = '';
+      try{
+        await signInWithEmailAndPassword(auth,
+          document.getElementById('fbLoginEmail').value.trim(),
+          document.getElementById('fbLoginPass').value);
+        // onAuthStateChanged below takes it from here
+      }catch(e){
+        const c = e && e.code || '';
+        err.textContent = (c.includes('invalid-credential') || c.includes('wrong-password') || c.includes('user-not-found') || c.includes('invalid-email'))
+          ? 'อีเมลหรือรหัสผ่านไม่ถูกต้อง'
+          : (c.includes('network') ? 'ไม่มีอินเทอร์เน็ต ลองใหม่อีกครั้ง' : 'เข้าสู่ระบบไม่สำเร็จ: ' + (e.message || c));
+        btn.disabled = false; btn.textContent = 'เข้าสู่ระบบ';
+      }
+    });
+  }
+
+  window.fbSignOut = async function(){
+    await signOut(auth);
+    location.reload();
+  };
+
+  let auth = null;
+  if(fbError){
+    window._fbReadyResolve();   // let the app show its usual Firebase error
+  } else {
+    auth = getAuth(app);
+    let resolved = false;
+    onAuthStateChanged(auth, user=>{
+      if(user){
+        const gate = document.getElementById('fbLoginGate');
+        if(gate) gate.remove();
+        window._fbAwaitingLogin = false;
+        if(!resolved){ resolved = true; window._fbReadyResolve(); }
+      } else if(!resolved){
+        showLoginScreen();
+      } else {
+        location.reload();      // signed out while the app was open
+      }
+    });
+  }
 </script>
 <style>
   :root{
@@ -342,7 +406,11 @@ function fbReadyOrTimeout(){
   if(!window._fbReadyRaced){
     window._fbReadyRaced = Promise.race([
       window.fbReady,
-      new Promise((_,rej)=> setTimeout(()=> rej(new Error('เชื่อมต่อฐานข้อมูล Firebase ไม่สำเร็จ (หมดเวลารอ) ลองรีเฟรชหน้าใหม่')), 8000))
+      // the 8s timeout is paused while the login screen is up (typing a password can take longer)
+      new Promise((_,rej)=> setTimeout(function check(){
+        if(window._fbAwaitingLogin) return setTimeout(check, 1000);
+        rej(new Error('เชื่อมต่อฐานข้อมูล Firebase ไม่สำเร็จ (หมดเวลารอ) ลองรีเฟรชหน้าใหม่'));
+      }, 8000))
     ]);
   }
   return window._fbReadyRaced;
